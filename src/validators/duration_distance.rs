@@ -4,10 +4,10 @@ use geo::{Distance as _, Haversine};
 use gtfs_structures::RouteType::*;
 use itertools::Itertools;
 
-fn distance_and_duration(
+fn distance_and_times(
     departure: &gtfs_structures::StopTime,
     arrival: &gtfs_structures::StopTime,
-) -> Option<(f64, f64)> {
+) -> Option<(f64, u32, u32)> {
     match (
         arrival.arrival_time,
         departure.departure_time,
@@ -19,10 +19,9 @@ fn distance_and_duration(
         (Some(arrival), Some(departure), Some(d_lon), Some(d_lat), Some(a_lon), Some(a_lat)) => {
             let dep_point = geo::Point::new(d_lon, d_lat);
             let arr_point = geo::Point::new(a_lon, a_lat);
-            let duration = f64::from(arrival) - f64::from(departure);
             let distance = Haversine.distance(dep_point, arr_point);
 
-            Some((distance, duration))
+            Some((distance, departure, arrival))
         }
         _ => None,
     }
@@ -58,7 +57,10 @@ fn validate_speeds(
     for trip in gtfs.trips.values() {
         let route = gtfs.get_route(&trip.route_id)?;
         for (departure, arrival) in trip.stop_times.iter().tuple_windows() {
-            if let Some((distance, duration)) = distance_and_duration(departure, arrival) {
+            if let Some((distance, departure_time, arrival_time)) =
+                distance_and_times(departure, arrival)
+            {
+                let duration = f64::from(arrival_time) - f64::from(departure_time);
                 let issue_kind = if distance < 10.0 {
                     Some((
                         Severity::Information,
@@ -68,14 +70,8 @@ fn validate_speeds(
                 // Some timetable are rounded to the minute. For short distances this can result in a null duration
                 // If stops are more than 500m appart, they should need at least a minute
                 } else if duration == 0.0 && distance > 500.0 {
-                    Some((
-                        Severity::Warning,
-                        IssueType::NullDuration,
-                        format!(
-                            "travel duration is null, but there are {:.0} meters between the stops",
-                            distance
-                        ),
-                    ))
+                    // Only format trip details when we actually keep the example.
+                    Some((Severity::Warning, IssueType::NullDuration, String::new()))
                 } else if duration > 0.0
                     && distance / duration > max_speed(route.route_type, custom_rules)
                 {
@@ -113,28 +109,46 @@ fn validate_speeds(
                 // we want to limit the number of duplicate, we we don't want an issue for all the trip between A&B
                 // we group all the issue by stops (and issue type)
                 if let Some((severity, issue_type, details)) = issue_kind {
-                    // it's a bit of a trick, if we have an issue between A&B, we don't want a duplicate issue between B&A
-                    let key = if departure.stop.id < arrival.stop.id {
-                        (
-                            departure.stop.id.clone(),
-                            arrival.stop.id.clone(),
-                            issue_type,
-                            severity,
-                        )
+                    // Group both directions without copying stop IDs for each trip.
+                    let (a, b) = if departure.stop.id < arrival.stop.id {
+                        (&departure.stop.id, &arrival.stop.id)
                     } else {
-                        (
-                            arrival.stop.id.clone(),
-                            departure.stop.id.clone(),
-                            issue_type,
-                            severity,
-                        )
+                        (&arrival.stop.id, &departure.stop.id)
                     };
+                    let make_issue = || {
+                        let mut issue = Issue::new_with_obj(severity, issue_type, &*departure.stop)
+                            .add_related_object(&*arrival.stop);
+                        issue.details = Some(if issue_type == IssueType::NullDuration {
+                            format!(
+                                "travel duration is null, but there are {distance:.0} meters between the stops. \
+                                 Example: trip_id {}, departure at stop_sequence {} and arrival at stop_sequence {} \
+                                 both at {:02}:{:02}:{:02}",
+                                trip.id,
+                                departure.stop_sequence,
+                                arrival.stop_sequence,
+                                departure_time / 3600,
+                                departure_time / 60 % 60,
+                                departure_time % 60
+                            )
+                        } else {
+                            details.clone()
+                        });
+                        issue
+                    };
+                    let (example_id, issue) = issues_by_stops_and_type
+                        .entry((a, b, issue_type, severity))
+                        .or_insert_with(|| (&trip.id, make_issue()));
 
-                    let issue = issues_by_stops_and_type.entry(key).or_insert_with(|| {
-                        Issue::new_with_obj(severity, issue_type, &*departure.stop)
-                            .add_related_object(&*arrival.stop)
-                            .details(&details)
-                    });
+                    // Trip iteration is unordered. Keep the first matching segment of the
+                    // lowest trip ID, including its direction, and retain all related routes.
+                    if issue_type == IssueType::NullDuration && &trip.id < *example_id {
+                        let mut replacement = make_issue();
+                        replacement
+                            .related_objects
+                            .extend(issue.related_objects.drain(1..));
+                        *issue = replacement;
+                        *example_id = &trip.id;
+                    }
 
                     // In the past, we added each individual "trip" here, but it led to overly large
                     // payloads due to the cardinality of trips (https://github.com/etalab/transport-validator/issues/101).
@@ -154,7 +168,10 @@ fn validate_speeds(
         }
     }
 
-    Ok(issues_by_stops_and_type.into_values().collect())
+    Ok(issues_by_stops_and_type
+        .into_values()
+        .map(|(_, issue)| issue)
+        .collect())
 }
 
 pub fn validate(
@@ -250,4 +267,48 @@ fn test_optimisation_route_trips() {
         .map(|r| r.id.as_str())
         .collect();
     assert_eq!(ids, BTreeSet::from(["stop002", "route2", "route1"]));
+}
+
+#[test]
+fn test_null_duration_example() {
+    let mut gtfs = gtfs_structures::Gtfs::new("test_data/duration_distance").unwrap();
+
+    // A second offending trip runs in the opposite direction after midnight.
+    let mut route = gtfs.routes["route1"].clone();
+    route.id = "route2".into();
+    let mut trip = gtfs.trips["null_duration"].clone();
+    trip.id = "night".into();
+    trip.route_id = route.id.clone();
+    trip.stop_times.reverse();
+    let time = 25 * 3600 + 2 * 60 + 3;
+    trip.stop_times[0].stop_sequence = 7;
+    trip.stop_times[0].arrival_time = Some(time - 120);
+    trip.stop_times[0].departure_time = Some(time);
+    trip.stop_times[1].stop_sequence = 12;
+    trip.stop_times[1].arrival_time = Some(time);
+    trip.stop_times[1].departure_time = Some(time + 60);
+    gtfs.routes.insert(route.id.clone(), route);
+    gtfs.trips.insert(trip.id.clone(), trip);
+
+    let issues = validate(&gtfs, &Default::default());
+    let issue = issues
+        .iter()
+        .filter(|i| i.issue_type == IssueType::NullDuration)
+        .exactly_one()
+        .unwrap();
+    assert_eq!(Severity::Warning, issue.severity);
+    assert_eq!(
+        issue.details.as_deref(),
+        Some(
+            "travel duration is null, but there are 5430975 meters between the stops. Example: trip_id night, departure at stop_sequence 7 and arrival at stop_sequence 12 both at 25:02:03"
+        )
+    );
+    assert_eq!("null", issue.object_id);
+    assert_eq!("near1", issue.related_objects[0].id);
+    let mut routes = issue.related_objects[1..]
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect_vec();
+    routes.sort_unstable();
+    assert_eq!(routes, ["route1", "route2"]);
 }
