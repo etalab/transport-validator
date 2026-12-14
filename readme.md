@@ -380,12 +380,24 @@ You can then ask for a validation:
 
 - `--input` or `-i`: Path (can be a directory or a zip file) or HTTP URL (file
   will be downloaded) of the GTFS file.
+- `--fail-on-errors`: Exit with status 1 for fatal issues or errors.
+- `--fail-on-warnings`: Exit with status 1 for fatal issues, errors or warnings.
 - `--max-issues` or `-m`: The maxium number of issues per type. Defaults to
   1000.
 - `--output-format` or `-f`: Output format (when using the validator in command
   line). Value by default is `json`, but `yaml` is also available.
 - `--custom-rules` or `-c`: Path to a YAML file containing custom values to use
   during the validation.
+
+For scripts and CI, choose one failure threshold and pass it with `--input`.
+The validator prints the same report before exiting. The exit status considers
+all issues, even when `--max-issues 0` hides the details. Informational issues
+never cause a failure. Without either option, validation issues still result
+in status 0.
+
+```sh
+cargo run --release -- --input feed.zip --fail-on-errors > report.json
+```
 
 ## Custom rules
 
